@@ -87,8 +87,20 @@ app.use(cookieParser())
 // ========== 认证中间件 ==========
 const AUTH_TOKEN_KEY = 'atc_token'
 
+// 安全(2026-11-07 审计 P2-23): Cookie 的 secure 标志。
+// 生产环境（NODE_ENV=production，或显式 ATC_COOKIE_SECURE=true）必须为 true，
+// 否则登录 Cookie 会随明文 HTTP 请求一起泄露。
+const IS_PROD = process.env.NODE_ENV === 'production'
+const COOKIE_SECURE = IS_PROD || String(process.env.ATC_COOKIE_SECURE || '').toLowerCase() === 'true'
+const COOKIE_MAX_AGE = 7 * 24 * 60 * 60 * 1000 // 7 天
+
+function readBearer(req) {
+  const header = req.headers?.authorization || ''
+  return header.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : ''
+}
+
 function isAuthenticated(req) {
-  const token = req.cookies?.[AUTH_TOKEN_KEY] || req.headers?.authorization?.replace('Bearer ', '')
+  const token = req.cookies?.[AUTH_TOKEN_KEY] || readBearer(req)
   if (!token) return false
 
   // 安全加固（2026-08-20）：必须通过主站 JWT 签名验证（HS256 白名单 + 密钥轮换窗口）
@@ -98,31 +110,39 @@ function isAuthenticated(req) {
   return true
 }
 
+/** 写入认证 Cookie（只在 token 已通过签名校验后调用） */
+function setAuthCookie(res, token, claims) {
+  res.cookie(AUTH_TOKEN_KEY, token, {
+    httpOnly: true,
+    secure: COOKIE_SECURE,
+    sameSite: 'lax',
+    maxAge: COOKIE_MAX_AGE
+  })
+  // 非敏感展示信息：只回写验签得到的 claims，避免客户端任意 JSON 注入
+  if (claims) {
+    res.cookie('atc_user', JSON.stringify(claims), {
+      httpOnly: false,
+      secure: COOKIE_SECURE,
+      sameSite: 'lax',
+      maxAge: COOKIE_MAX_AGE
+    })
+  }
+}
+
 // ========== Cookie 设置辅助（必须在 API 代理之前注册） ==========
 // 这些端点由 ATC Center 本地处理，不能被代理到主后端
 app.post('/api/auth/login/setcookie', (req, res) => {
-  const { token, user } = req.body
+  // 安全(2026-11-07 审计 P2-23): 旧实现把请求体里的任意字符串直接写成登录 Cookie。
+  // 现在只接受 Authorization: Bearer（或请求体 token）且必须通过主站签名校验。
+  const token = readBearer(req) || (typeof req.body?.token === 'string' ? req.body.token : '')
   if (!token) {
     return res.status(400).json({ success: false, message: '缺少 token' })
   }
-
-  res.cookie(AUTH_TOKEN_KEY, token, {
-    httpOnly: true,
-    secure: false, // 本地开发设为 false
-    sameSite: 'lax',
-    maxAge: 7 * 24 * 60 * 60 * 1000 // 7 天
-  })
-
-  // 同时也将用户信息存入 cookie（非敏感信息）
-  if (user) {
-    res.cookie('atc_user', JSON.stringify(user), {
-      httpOnly: false,
-      secure: false,
-      sameSite: 'lax',
-      maxAge: 7 * 24 * 60 * 60 * 1000
-    })
+  const claims = verifyWithMainSecret(token)
+  if (!claims) {
+    return res.status(401).json({ success: false, message: 'token 无效或已过期' })
   }
-
+  setAuthCookie(res, token, claims)
   res.json({ success: true })
 })
 
@@ -163,22 +183,32 @@ app.use((req, res, next) => {
   }
 
   if (REQUIRE_AUTH && !isAuthenticated(req)) {
-    // 检查 URL 参数中是否有 token
-    const tokenFromQuery = req.query.token
+    // 兼容旧链接：GET /path?token=<主站 JWT>
+    // 安全(2026-11-07 审计 P2-23): 必须先验签再写 Cookie，验签失败直接按未登录处理，
+    // 绝不把 URL 里的任意字符串落成登录态。Cookie 只在 HTTPS 下下发（生产）。
+    const tokenFromQuery = typeof req.query.token === 'string' ? req.query.token : ''
     if (tokenFromQuery) {
-      // 如果是登录页面跳转带 token，设置 cookie
-      res.cookie(AUTH_TOKEN_KEY, tokenFromQuery, {
-        httpOnly: true,
-        secure: false,
-        sameSite: 'lax',
-        maxAge: 7 * 24 * 60 * 60 * 1000
-      })
-      // 重定向到去掉 token 参数的首页
-      const cleanUrl = req.path
-      return res.redirect(cleanUrl)
+      const claims = verifyWithMainSecret(tokenFromQuery)
+      if (claims) {
+        setAuthCookie(res, tokenFromQuery, claims)
+        // 重定向到去掉 token 参数的地址，避免 token 留在地址栏/访问日志
+        const params = new URLSearchParams()
+        for (const [k, v] of Object.entries(req.query)) {
+          if (k === 'token') continue
+          if (typeof v === 'string') params.set(k, v)
+        }
+        const qs = params.toString()
+        return res.redirect(req.path + (qs ? `?${qs}` : ''))
+      }
     }
-    // 重定向到登录页面，记住来源
-    return res.redirect(`/login?redirect=${encodeURIComponent(req.originalUrl)}`)
+    // 重定向到登录页面，记住来源（来源地址中同样不保留 token 参数）
+    const params = new URLSearchParams()
+    for (const [k, v] of Object.entries(req.query)) {
+      if (k === 'token') continue
+      if (typeof v === 'string') params.set(k, v)
+    }
+    const qs = params.toString()
+    return res.redirect(`/login?redirect=${encodeURIComponent(req.path + (qs ? `?${qs}` : ''))}`)
   }
 
   next()

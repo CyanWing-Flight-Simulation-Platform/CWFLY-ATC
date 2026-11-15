@@ -9,11 +9,14 @@ import prisma from './prisma.js'
 import { sendAtcMail } from './mailer.js'
 import { authenticate, requireInstructor, requireAdmin } from './middleware/auth.js'
 import mysql from 'mysql2/promise'
+// 安全(2026-11-07 审计 P1-13): JWT 密钥统一由 config.js 提供，
+// 该模块在缺失/过短/命中已知弱默认值时直接 fail-closed 退出进程，此处不得再写兜底常量。
+import { JWT_SECRET } from './config.js'
+import { normalizeEmail, isAllowedActionUrl, getRecipientAllowedDomains, sanitizeLine, hitRateLimit } from './security.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const app = express()
 const PORT = process.env.PORT || 4000
-const JWT_SECRET = process.env.JWT_SECRET || 'cw-atc-secret-key-2026'
 const MAIN_API = process.env.MAIN_API || 'https://api.cwflysim.cn/api'
 
 // 主站 API 请求封装：统一附带浏览器 UA + X-Requested-With，绕过主站反爬虫中间件
@@ -54,15 +57,22 @@ app.use('/uploads', express.static(path.resolve(__dirname, '../../uploads')))
 // ==================== 认证（与主站同步登录） ====================
 app.post('/api/auth/login', async (req, res) => {
   try {
-    const { cid, password } = req.body
+    const { cid, password } = req.body || {}
+    if (!cid || !password) {
+      return res.status(400).json({ success: false, message: '请输入 CID 与密码' })
+    }
     // 通过主站 API 验证登录
     const loginRes = await mainApiFetch('/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cid, password })
+      body: JSON.stringify({ cid: String(cid), password: String(password) })
     })
-    const loginData = await loginRes.json()
+    const loginData = await loginRes.json().catch(() => ({}))
     if (!loginData.success) {
+      return res.status(401).json({ success: false, message: 'CID 或密码错误' })
+    }
+    // 主站要求在异地登录时走邮箱验证码，ATC 侧不透传该中间态，统一按失败处理
+    if (loginData.needVerify || !loginData.data?.user) {
       return res.status(401).json({ success: false, message: 'CID 或密码错误' })
     }
 
@@ -71,7 +81,7 @@ app.post('/api/auth/login', async (req, res) => {
     const token = jwt.sign({
       cid: user.cid, username: user.username,
       role: user.role, fsdLevel: user.fsdLevel
-    }, JWT_SECRET, { expiresIn: '24h' })
+    }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' })
 
     // 同步/创建 ATC 用户扩展信息（从主站同步 fsdLevel）
     let atcUser = await prisma.atcUser.findUnique({ where: { cid: user.cid } })
@@ -92,7 +102,9 @@ app.post('/api/auth/login', async (req, res) => {
       data: { token, user: { ...user, atcRating: atcUser.rating, instructor: atcUser.instructor, totalHours: atcUser.totalHours } }
     })
   } catch (e) {
-    res.status(500).json({ success: false, message: e.message })
+    // 安全(2026-11-07 审计 P2-23): 失败响应不再回显内部错误细节（可能泄露网络/上游地址）
+    console.error('[auth/login]', e?.message)
+    res.status(500).json({ success: false, message: '登录服务暂时不可用，请稍后再试' })
   }
 })
 
@@ -119,7 +131,7 @@ app.post('/api/auth/oauth/login', async (req, res) => {
     const token = jwt.sign({
       cid: user.cid, username: user.username,
       role: user.role, fsdLevel: user.fsdLevel
-    }, JWT_SECRET, { expiresIn: '24h' })
+    }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' })
 
     // 同步/创建 ATC 用户
     let atcUser = await prisma.atcUser.findUnique({ where: { cid: user.cid } })
@@ -214,8 +226,15 @@ app.get('/api/questions', authenticate, async (req, res) => {
     const { category } = req.query
     const where = category ? { category } : {}
     const data = await prisma.question.findMany({ where, orderBy: { id: 'desc' } })
-    res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+    // 安全(2026-11-07 审计 P2-23): 非管理员一律剥离答案与解析，
+    // 否则任何登录用户都能直接拿到题库正确答案（考试形同虚设）。
+    const isAdmin = (req.user.fsdLevel ?? 0) >= 11
+    const safe = isAdmin ? data : data.map(({ answer, explain, ...rest }) => rest)
+    res.json({ success: true, data: safe })
+  } catch (e) {
+    console.error('[questions]', e?.message)
+    res.status(500).json({ success: false, message: '操作失败' })
+  }
 })
 
 app.post('/api/questions', authenticate, requireAdmin, async (req, res) => {
@@ -568,18 +587,26 @@ app.get('/api/schedules', authenticate, async (req, res) => {
     const where = {}
     // 教员/管理员可查看全部，普通用户只看自己
     const isStaff = (req.user.fsdLevel ?? 0) >= 8
-    if (!isStaff) where.cid = req.user.cid
+    if (isStaff) {
+      // 安全(2026-11-07 审计 P2-23): ?cid= 仅对 staff 生效；
+      // 旧实现先按本人过滤后被 ?cid= 覆盖，导致普通用户可越权读取任意管制员排班（IDOR）。
+      if (cid) where.cid = String(cid)
+    } else {
+      where.cid = req.user.cid
+    }
     if (date) {
       const d = new Date(date)
       where.date = { gte: new Date(d.setHours(0,0,0,0)), lt: new Date(new Date(date).setHours(23,59,59,999)) }
     }
-    if (cid) where.cid = cid
     const data = await prisma.schedule.findMany({
       where,
       orderBy: [{ date: 'asc' }, { startTime: 'asc' }]
     })
     res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) {
+    console.error('[schedules]', e?.message)
+    res.status(500).json({ success: false, message: '操作失败' })
+  }
 })
 
 // 创建排班（教员/管理员）
@@ -708,11 +735,14 @@ app.get('/api/instructors', authenticate, async (req, res) => {
     const hoursByCid = {}
     for (const a of atcUsers) hoursByCid[String(a.cid)] = a.totalHours || 0
 
+    // 安全(2026-11-07 审计 P2-23): email / qq 属于联系方式（个人信息），
+    // 仅管理员（fsdLevel >= 11）可见；普通用户只返回展示所需的公开字段。
+    const isAdmin = (req.user.fsdLevel ?? 0) >= 11
     const result = rows.map(r => ({
       cid: String(r.cid),
       name: r.username || '',
-      email: r.email || '',
-      qq: r.qq || '',
+      email: isAdmin ? (r.email || '') : '',
+      qq: isAdmin ? (r.qq || '') : '',
       rating: r.fsdLevel ?? 0,
       totalHours: hoursByCid[String(r.cid)] ?? 0,
       flightHours: 0
@@ -721,7 +751,7 @@ app.get('/api/instructors', authenticate, async (req, res) => {
     res.json({ success: true, data: result })
   } catch (e) {
     console.error('[instructors] 主库读取失败，回退到本地 AtcUser 表:', e.message)
-    // 回退：本地 AtcUser（至少保证有数据返回）
+    // 回退：本地 AtcUser（至少保证有数据返回；本地表无 email/qq，结构保持一致）
     try {
       const fallback = await prisma.atcUser.findMany({
         where: { rating: { gte: 8 } },
@@ -733,7 +763,7 @@ app.get('/api/instructors', authenticate, async (req, res) => {
       }))
       return res.json({ success: true, data: result })
     } catch {
-      return res.status(500).json({ success: false, message: e.message })
+      return res.status(500).json({ success: false, message: '读取教员列表失败' })
     }
   } finally {
     if (conn) await conn.end().catch(() => {})
@@ -768,15 +798,91 @@ app.post('/api/instructor-applications', authenticate, async (req, res) => {
 })
 
 // ==================== ATC 邮件发送 ====================
-// 通用发送接口（仅限服务端内部或管理员调用）
-app.post('/api/mail/send', authenticate, requireInstructor, async (req, res) => {
+// 通用发送接口（仅限管理员 rating >= 11 调用）
+// 安全(2026-11-07 审计 P2-23): 旧实现只要求「教员及以上」，任何 I1 都能用平台发件账号
+// 向任意地址发送任意正文/链接（钓鱼与信誉滥用）。整改为：
+//   1) 仅管理员（rating >= 11）；
+//   2) 收件人必须是单个合法邮箱，且命中「已注册用户邮箱」或域名白名单；
+//   3) 按钮 URL 主机白名单（见 security.js）；
+//   4) 正文/按钮文本在 mailer.js 统一 HTML 转义；
+//   5) 单 IP 每小时上限 20 封。
+const MAIL_SEND_MAX_PER_HOUR = 20
+
+app.post('/api/mail/send', authenticate, requireAdmin, async (req, res) => {
   try {
-    const { to, subject, body, action, actionUrl } = req.body
-    if (!to || !subject || !body) return res.status(400).json({ success: false, message: '缺少必填字段' })
-    const result = await sendAtcMail(to, { subject, body, action, actionUrl })
+    const { to, subject, body, action, actionUrl } = req.body || {}
+    if (!to || !subject || !body) {
+      return res.status(400).json({ success: false, message: '缺少必填字段' })
+    }
+
+    const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || 'unknown'
+    if (hitRateLimit(`mail:${req.user.cid}:${ip}`, MAIL_SEND_MAX_PER_HOUR, 60 * 60 * 1000)) {
+      return res.status(429).json({ success: false, message: '邮件发送过于频繁，请稍后再试' })
+    }
+
+    const recipient = normalizeEmail(to)
+    if (!recipient) {
+      return res.status(400).json({ success: false, message: '收件人必须是单个合法邮箱地址' })
+    }
+    // 收件人白名单：显式域名白名单命中即可；否则尝试确认为平台注册用户邮箱（fail-closed）
+    const allowedDomains = getRecipientAllowedDomains()
+    const domain = recipient.split('@')[1] || ''
+    let recipientAllowed = allowedDomains.has(domain)
+    if (!recipientAllowed) {
+      recipientAllowed = await isRegisteredUserEmail(recipient)
+    }
+    if (!recipientAllowed) {
+      return res.status(400).json({
+        success: false,
+        message: '收件人不在白名单内（仅允许平台注册用户邮箱，或由 MAIL_RECIPIENT_ALLOWED_DOMAINS 显式放行的域名）'
+      })
+    }
+
+    if (actionUrl && !isAllowedActionUrl(actionUrl)) {
+      return res.status(400).json({ success: false, message: '按钮 URL 不在白名单内' })
+    }
+    if (String(body).length > 5000 || sanitizeLine(subject, 200).length === 0) {
+      return res.status(400).json({ success: false, message: '邮件内容不合法' })
+    }
+
+    const result = await sendAtcMail(recipient, {
+      subject: sanitizeLine(subject, 120),
+      body: String(body).slice(0, 5000),
+      action: action ? sanitizeLine(action, 40) : undefined,
+      actionUrl: actionUrl || undefined
+    })
     res.json({ success: true, data: result })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) {
+    console.error('[mail/send]', e?.message)
+    res.status(500).json({ success: false, message: '发送失败' })
+  }
 })
+
+/**
+ * 收件人是否为平台注册用户（读取主站只读查询）。
+ * 主库不可达 / 未配置时返回 false（fail-closed，交由域名白名单兜底）。
+ */
+async function isRegisteredUserEmail(email) {
+  let conn = null
+  try {
+    const mainDbUrl = new URL(process.env.MAIN_DB_URL || 'mysql://root:password@localhost:3306/cwfly')
+    conn = await mysql.createConnection({
+      host: mainDbUrl.hostname,
+      port: Number(mainDbUrl.port) || 3306,
+      user: mainDbUrl.username,
+      password: mainDbUrl.password,
+      database: mainDbUrl.pathname.replace(/^\//, '') || 'cwfly',
+      connectTimeout: 3000
+    })
+    const [rows] = await conn.query('SELECT cid FROM User WHERE email = ? LIMIT 1', [email])
+    return Array.isArray(rows) && rows.length > 0
+  } catch (e) {
+    console.warn('[mail/send] 主库校验收件人失败，按白名单策略拒绝:', e?.message)
+    return false
+  } finally {
+    if (conn) await conn.end().catch(() => {})
+  }
+}
 
 // 发送测试邮件（调试用）
 app.post('/api/mail/test', authenticate, requireAdmin, async (req, res) => {
