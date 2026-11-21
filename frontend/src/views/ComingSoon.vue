@@ -25,7 +25,8 @@
         <h4 class="card-title">{{ item.title }}</h4>
         <p class="card-desc text-sm text-muted">{{ item.desc }}</p>
         <div class="card-actions">
-          <a v-if="item.content?.startsWith('/uploads') || item.content?.startsWith('http')" :href="item.content" target="_blank" class="btn btn-primary btn-sm">查看</a>
+          <a v-if="item.content?.startsWith('http')" :href="item.content" target="_blank" rel="noopener" class="btn btn-primary btn-sm">查看</a>
+          <button v-else-if="item.content?.startsWith('/uploads')" class="btn btn-primary btn-sm" @click="openAttachment(item.content)">查看</button>
           <button v-else class="btn btn-outline btn-sm" @click="viewContent(item)">阅读</button>
         </div>
       </div>
@@ -45,6 +46,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { articleApi, videoApi } from '@/api/index.js'
+import api from '@/api/index.js'
 
 const tab = ref('all')
 const articles = ref([])
@@ -71,6 +73,17 @@ const filtered = computed(() => {
 
 function viewContent(item) {
   viewing.value = item
+}
+
+async function openAttachment(url) {
+  try {
+    const blob = await api.get('/files', { params: { path: url }, responseType: 'blob' })
+    const objectUrl = URL.createObjectURL(blob)
+    window.open(objectUrl, '_blank', 'noopener')
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60000)
+  } catch (e) {
+    alert(e?.message || '文件读取失败')
+  }
 }
 
 onMounted(async () => {

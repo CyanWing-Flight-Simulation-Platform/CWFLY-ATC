@@ -4,6 +4,7 @@ import cors from 'cors'
 import jwt from 'jsonwebtoken'
 import multer from 'multer'
 import path from 'path'
+import { randomUUID } from 'crypto'
 import { fileURLToPath } from 'url'
 import prisma from './prisma.js'
 import { sendAtcMail } from './mailer.js'
@@ -16,6 +17,8 @@ import { normalizeEmail, isAllowedActionUrl, getRecipientAllowedDomains, sanitiz
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const app = express()
+// 安全(2026-11-20): 依赖代理注入的真实客户端 IP，供限流使用
+app.set('trust proxy', 1)
 const PORT = process.env.PORT || 4000
 const MAIN_API = process.env.MAIN_API || 'https://api.cwflysim.cn/api'
 
@@ -38,7 +41,11 @@ if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true })
 // Multer 文件上传配置
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, UPLOAD_DIR),
-  filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname)
+  // 服务端生成文件名，禁止使用客户端 originalname（路径穿越/冲突/超长）
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase()
+    cb(null, `${randomUUID()}${ext}`)
+  }
 })
 const upload = multer({
   storage,
@@ -47,16 +54,51 @@ const upload = multer({
     const ext = path.extname(file.originalname).toLowerCase()
     cb(null, allowed.includes(ext))
   },
-  limits: { fileSize: 100 * 1024 * 1024 } // 100MB
+  limits: { fileSize: 25 * 1024 * 1024 } // 25MB
 })
 
 app.use(cors({ origin: ['http://localhost:5175', 'http://localhost:5176', 'http://localhost:5173'], credentials: true }))
 app.use(express.json())
-app.use('/uploads', express.static(path.resolve(__dirname, '../../uploads')))
+
+// 安全(2026-11-20): 上传文件不再公开静态直出；必须通过 /api/files 鉴权读取。
+const UPLOADS_ROOT = path.resolve(__dirname, '../../uploads')
+app.get('/api/files', authenticate, (req, res) => {
+  const requested = String(req.query.path || '')
+  if (!requested.startsWith('/uploads/')) {
+    return res.status(400).json({ success: false, message: '非法文件路径' })
+  }
+  const relative = requested.slice('/uploads/'.length)
+  const full = path.resolve(UPLOADS_ROOT, relative)
+  if (full !== UPLOADS_ROOT && !full.startsWith(UPLOADS_ROOT + path.sep)) {
+    return res.status(403).json({ success: false, message: '禁止访问' })
+  }
+  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+    return res.status(404).json({ success: false, message: '文件不存在' })
+  }
+  res.sendFile(full)
+})
+
+function clientIp(req) {
+  return req.ip || req.socket?.remoteAddress || 'unknown'
+}
+
+function failServer(res, e, where = 'atc') {
+  console.error(`[atc:${where}]`, e?.stack || e?.message || e)
+  return res.status(500).json({ success: false, message: '服务器内部错误' })
+}
+
+function hasAtcAccess(user) {
+  const perms = String(user?.permissions || '').split(',').map((x) => x.trim()).filter(Boolean)
+  return perms.includes('controller') || Number(user?.fsdLevel || 0) >= 2 || Number(user?.rating || 0) >= 11
+}
 
 // ==================== 认证（与主站同步登录） ====================
 app.post('/api/auth/login', async (req, res) => {
   try {
+    const ip = clientIp(req)
+    if (hitRateLimit(`atc-login:${ip}`, 5, 15 * 60 * 1000)) {
+      return res.status(429).json({ success: false, message: '登录尝试过于频繁，请 15 分钟后再试' })
+    }
     const { cid, password } = req.body || {}
     if (!cid || !password) {
       return res.status(400).json({ success: false, message: '请输入 CID 与密码' })
@@ -77,6 +119,10 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     const user = loginData.data.user
+    // 安全(2026-11-20): 权限校验必须在服务端完成，前端判断只用于展示。
+    if (!hasAtcAccess(user)) {
+      return res.status(403).json({ success: false, message: '无权限访问 ATC Center，仅限管制员/教员' })
+    }
     // 签发 ATC 专用 token
     const token = jwt.sign({
       cid: user.cid, username: user.username,
@@ -127,6 +173,9 @@ app.post('/api/auth/oauth/login', async (req, res) => {
     }
 
     const user = profileData.data
+    if (!hasAtcAccess(user)) {
+      return res.status(403).json({ success: false, message: '无权限访问 ATC Center，仅限管制员/教员' })
+    }
     // 签发 ATC 专用 token
     const token = jwt.sign({
       cid: user.cid, username: user.username,
@@ -151,7 +200,7 @@ app.post('/api/auth/oauth/login', async (req, res) => {
       data: { token, user: { ...user, atcRating: atcUser.rating, instructor: atcUser.instructor, totalHours: atcUser.totalHours } }
     })
   } catch (e) {
-    res.status(500).json({ success: false, message: e.message })
+    failServer(res, e)
   }
 })
 
@@ -216,7 +265,7 @@ app.get('/api/auth/profile', authenticate, async (req, res) => {
       }
     })
   } catch (e) {
-    res.status(500).json({ success: false, message: e.message })
+    failServer(res, e)
   }
 })
 
@@ -245,7 +294,7 @@ app.post('/api/questions', authenticate, requireAdmin, async (req, res) => {
       data: { content, options: JSON.stringify(options), answer, category: category || '', difficulty: difficulty || 1, explain: explain || '', authorCid: req.user.cid }
     })
     res.json({ success: true, data: q })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.put('/api/questions/:id', authenticate, requireAdmin, async (req, res) => {
@@ -256,14 +305,14 @@ app.put('/api/questions/:id', authenticate, requireAdmin, async (req, res) => {
       data: { ...(content !== undefined && { content }), ...(options !== undefined && { options: JSON.stringify(options) }), ...(answer !== undefined && { answer }), ...(category !== undefined && { category }), ...(difficulty !== undefined && { difficulty }), ...(explain !== undefined && { explain }) }
     })
     res.json({ success: true, data: q })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.delete('/api/questions/:id', authenticate, requireAdmin, async (req, res) => {
   try {
     await prisma.question.delete({ where: { id: Number(req.params.id) } })
     res.json({ success: true, message: '已删除' })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 考试管理 ====================
@@ -271,7 +320,7 @@ app.get('/api/exams', authenticate, async (req, res) => {
   try {
     const data = await prisma.exam.findMany({ orderBy: { id: 'desc' } })
     res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.get('/api/exams/:id', authenticate, async (req, res) => {
@@ -286,7 +335,7 @@ app.get('/api/exams/:id', authenticate, async (req, res) => {
     // 移除答案
     const safe = shuffled.map(q => ({ id: q.id, content: q.content, options: q.options, difficulty: q.difficulty }))
     res.json({ success: true, data: { ...exam, questions: safe } })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.post('/api/exams', authenticate, requireAdmin, async (req, res) => {
@@ -296,7 +345,7 @@ app.post('/api/exams', authenticate, requireAdmin, async (req, res) => {
       data: { title, description: description || '', questionIds: JSON.stringify(questionIds || []), passingScore: passingScore || 70, duration: duration || 60, category: category || '', createdBy: req.user.cid, published: true }
     })
     res.json({ success: true, data: exam })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.put('/api/exams/:id', authenticate, requireAdmin, async (req, res) => {
@@ -307,14 +356,14 @@ app.put('/api/exams/:id', authenticate, requireAdmin, async (req, res) => {
       data: { ...(title !== undefined && { title }), ...(description !== undefined && { description }), ...(questionIds !== undefined && { questionIds: JSON.stringify(questionIds) }), ...(passingScore !== undefined && { passingScore }), ...(duration !== undefined && { duration }), ...(category !== undefined && { category }), ...(published !== undefined && { published }) }
     })
     res.json({ success: true, data: exam })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.delete('/api/exams/:id', authenticate, requireAdmin, async (req, res) => {
   try {
     await prisma.exam.delete({ where: { id: Number(req.params.id) } })
     res.json({ success: true, message: '已删除' })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 考试作答 ====================
@@ -344,14 +393,14 @@ app.post('/api/exams/:id/submit', authenticate, async (req, res) => {
     })
 
     res.json({ success: true, data: { id: attempt.id, score, total, passed, percentage: Math.round(score / total * 100) } })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.get('/api/exam-attempts', authenticate, async (req, res) => {
   try {
     const data = await prisma.examAttempt.findMany({ where: { cid: req.user.cid }, orderBy: { id: 'desc' }, include: { exam: { select: { title: true } } } })
     res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 模拟机预约 ====================
@@ -363,7 +412,7 @@ app.get('/api/sim-sessions', authenticate, async (req, res) => {
     }
     const data = await prisma.simSession.findMany({ where, orderBy: { startTime: 'desc' } })
     res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.post('/api/sim-sessions', authenticate, async (req, res) => {
@@ -374,7 +423,7 @@ app.post('/api/sim-sessions', authenticate, async (req, res) => {
       data: { cid: req.user.cid, type: type || 'training', title: title || '', startTime: new Date(startTime), note: note || '', scope: scope || 'all', instructorCid: instructorCid || '', status: 'pending' }
     })
     res.json({ success: true, data: session })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.put('/api/sim-sessions/:id/status', authenticate, requireInstructor, async (req, res) => {
@@ -414,7 +463,7 @@ app.put('/api/sim-sessions/:id/status', authenticate, requireInstructor, async (
       }
     } catch {}
     res.json({ success: true, data: session })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 理论知识管理（文章 + 文件上传） ====================
@@ -425,7 +474,7 @@ app.get('/api/articles', authenticate, async (req, res) => {
     if (!req.query.all) where.published = true
     const data = await prisma.article.findMany({ where, orderBy: { id: 'desc' } })
     res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.post('/api/articles', authenticate, requireAdmin, async (req, res) => {
@@ -435,7 +484,7 @@ app.post('/api/articles', authenticate, requireAdmin, async (req, res) => {
       data: { title, content: content || '', summary: summary || '', category: category || '', authorCid: req.user.cid, published: true }
     })
     res.json({ success: true, data: article })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // 文件上传（理论知识/视频）
@@ -457,7 +506,7 @@ app.post('/api/articles/upload', authenticate, requireAdmin, upload.single('file
       }
     })
     res.json({ success: true, data: article, fileUrl })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.put('/api/articles/:id', authenticate, requireAdmin, async (req, res) => {
@@ -468,14 +517,14 @@ app.put('/api/articles/:id', authenticate, requireAdmin, async (req, res) => {
       data: { ...(title !== undefined && { title }), ...(content !== undefined && { content }), ...(summary !== undefined && { summary }), ...(category !== undefined && { category }), ...(published !== undefined && { published }) }
     })
     res.json({ success: true, data: article })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.delete('/api/articles/:id', authenticate, requireAdmin, async (req, res) => {
   try {
     await prisma.article.delete({ where: { id: Number(req.params.id) } })
     res.json({ success: true, message: '已删除' })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 视频管理 ====================
@@ -486,7 +535,7 @@ app.get('/api/videos', authenticate, async (req, res) => {
     if (!req.query.all) where.published = true
     const data = await prisma.video.findMany({ where, orderBy: { id: 'desc' } })
     res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.post('/api/videos', authenticate, requireAdmin, async (req, res) => {
@@ -496,7 +545,7 @@ app.post('/api/videos', authenticate, requireAdmin, async (req, res) => {
       data: { title, url, description: description || '', category: category || '', duration: duration || 0, authorCid: req.user.cid, published: true }
     })
     res.json({ success: true, data: video })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.put('/api/videos/:id', authenticate, requireAdmin, async (req, res) => {
@@ -507,14 +556,14 @@ app.put('/api/videos/:id', authenticate, requireAdmin, async (req, res) => {
       data: { ...(title !== undefined && { title }), ...(url !== undefined && { url }), ...(description !== undefined && { description }), ...(category !== undefined && { category }), ...(duration !== undefined && { duration }), ...(published !== undefined && { published }) }
     })
     res.json({ success: true, data: video })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.delete('/api/videos/:id', authenticate, requireAdmin, async (req, res) => {
   try {
     await prisma.video.delete({ where: { id: Number(req.params.id) } })
     res.json({ success: true, message: '已删除' })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 用户管理（管理中心） ====================
@@ -522,7 +571,7 @@ app.get('/api/admin/atc-users', authenticate, requireAdmin, async (req, res) => 
   try {
     const data = await prisma.atcUser.findMany({ orderBy: { id: 'asc' } })
     res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.put('/api/admin/atc-users/:cid', authenticate, requireAdmin, async (req, res) => {
@@ -533,7 +582,7 @@ app.put('/api/admin/atc-users/:cid', authenticate, requireAdmin, async (req, res
       data: { ...(rating !== undefined && { rating }), ...(instructor !== undefined && { instructor }), ...(totalHours !== undefined && { totalHours }) }
     })
     res.json({ success: true, data: user })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 批量同步用户（从主站拉取） ====================
@@ -567,7 +616,7 @@ app.post('/api/admin/atc-users/sync', authenticate, requireAdmin, async (req, re
     }
     res.json({ success: true, data: { total: mainUsers.length, created, updated } })
   } catch (e) {
-    res.status(500).json({ success: false, message: e.message })
+    failServer(res, e)
   }
 })
 
@@ -576,7 +625,7 @@ app.get('/api/admin/sim-sessions', authenticate, requireInstructor, async (req, 
   try {
     const data = await prisma.simSession.findMany({ orderBy: { startTime: 'desc' } })
     res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 管制排班 ====================
@@ -626,7 +675,7 @@ app.post('/api/schedules', authenticate, requireInstructor, async (req, res) => 
       }
     })
     res.json({ success: true, data: schedule })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // 更新排班
@@ -646,7 +695,7 @@ app.put('/api/schedules/:id', authenticate, requireInstructor, async (req, res) 
       }
     })
     res.json({ success: true, data: schedule })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // 删除排班
@@ -654,7 +703,7 @@ app.delete('/api/schedules/:id', authenticate, requireInstructor, async (req, re
   try {
     await prisma.schedule.delete({ where: { id: Number(req.params.id) } })
     res.json({ success: true, message: '已删除' })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 上管上报 ====================
@@ -685,7 +734,7 @@ app.get('/api/reports/stats', authenticate, async (req, res) => {
       instructorName = inst ? `教员 ${atcUser.instructor}` : ''
     }
     res.json({ success: true, data: { currentHours, unreportedCount, instructorCid, instructorName } })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // 获取上报列表
@@ -694,7 +743,7 @@ app.get('/api/reports', authenticate, async (req, res) => {
     const where = { cid: req.user.cid }
     const data = await prisma.report.findMany({ where, orderBy: { id: 'desc' } })
     res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // 新建上报
@@ -706,7 +755,7 @@ app.post('/api/reports', authenticate, async (req, res) => {
       data: { cid: req.user.cid, name: req.user.username || '', instructorCid, instructorName: instructorName || '', position, note: note || '', durationMin: durationMin || 0, status: 'pending' }
     })
     res.json({ success: true, data: report })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 教员列表（含详细信息） ====================
@@ -778,7 +827,7 @@ app.get('/api/instructor-applications', authenticate, async (req, res) => {
       orderBy: { id: 'desc' }
     })
     res.json({ success: true, data })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 app.post('/api/instructor-applications', authenticate, async (req, res) => {
@@ -794,7 +843,7 @@ app.post('/api/instructor-applications', authenticate, async (req, res) => {
       data: { cid: req.user.cid, name: req.user.username || '', targetCid }
     })
     res.json({ success: true, data: app })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== ATC 邮件发送 ====================
@@ -896,7 +945,7 @@ app.post('/api/mail/test', authenticate, requireAdmin, async (req, res) => {
       actionUrl: process.env.ATC_URL || 'http://localhost:5176'
     })
     res.json({ success: true, message: '测试邮件已发送', data: result })
-  } catch (e) { res.status(500).json({ success: false, message: e.message }) }
+  } catch (e) { failServer(res, e) }
 })
 
 // ==================== 启动 ====================

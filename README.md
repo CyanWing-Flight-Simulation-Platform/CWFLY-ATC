@@ -90,7 +90,7 @@ CWFLY-ATC/
 |---|---|---|
 | `DATABASE_URL` | ✅ | MySQL 连接串（与主站同库） |
 | `JWT_SECRET` | ✅ | 本服务 JWT 签名密钥 |
-| `PORT` | | 服务端口（默认 3002 左右，见 `.env.example`） |
+| `PORT` | | 后端服务端口（`backend/` 默认 4000；`server.js` 默认 5175；见 `.env.example`） |
 | `MAIN_API` | | 主站 API 地址（OAuth/在线快照） |
 | `SMTP_HOST/PORT/USERNAME/PASSWORD/FROM_EMAIL/FROM_NAME` | | 邮件通知（模拟机审批/考试） |
 
